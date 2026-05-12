@@ -1202,15 +1202,18 @@ void Builtins::Generate_InterpreterEntryTrampoline(
     __ j(equal, &skip_feedback_resolve, Label::kNear);
 
     // M-thread path: call minimal C function.
+    // Save caller-saved registers that are live after the call.
+    __ pushq(kInterpreterBytecodeOffsetRegister);  // Save r9 (caller-saved)
     __ pushq(kRootRegister);  // Save r13
     __ movq(rdi, Operand(rbp, StandardFrameConstants::kFunctionOffset));
-    __ movq(rsi, Operand(rsp, kSystemPointerSize));  // FV
+    __ movq(rsi, Operand(rsp, 2 * kSystemPointerSize));  // FV (skip saved r13 + r9)
     __ PrepareCallCFunction(2);
     __ CallCFunction(
         ExternalReference::Create(
             reinterpret_cast<Address>(&v8_goroutine_resolve_feedback)),
         2);
     __ popq(kRootRegister);  // Restore r13
+    __ popq(kInterpreterBytecodeOffsetRegister);  // Restore r9
     __ movq(Operand(rsp, 0), rax);  // Update FV on stack
   }
   __ bind(&skip_feedback_resolve);

@@ -17,7 +17,7 @@ function workAlloc() {
 function workCompute() {
     let sum = 0;
     for (let j = 0; j < 10_000_000; j++) {
-        sum += j;
+        sum += 2;
     }
     Atomics.add(counter, 0, 1);
     return sum;

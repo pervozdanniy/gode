@@ -9,7 +9,6 @@ const counter = new Int32Array(sab);
 
 console.log('Lock free: ', Atomics.isLockFree(counter.BYTES_PER_ELEMENT));
 
-const start = performance.now();
 
 class User {
     name = 'default';
@@ -39,7 +38,7 @@ function worker() {
 
         sum += j * 10;
         // arr[j] = sum;
-        // const len = arr.push(sum);
+        const len = arr.push(sum);
         // obj[`prop_${j}`] = arr[len - 1]
         // inner(j, sum);
         // obj.curr = arr[len - 1];
@@ -47,14 +46,18 @@ function worker() {
     Atomics.add(counter, 0, 1);
 }
 
+// worker()
+
+const start = performance.now();
+
 for (let i = 0; i < N; i++) {
     go(worker);
 }
 
 function waitAll() {
-    for (let i = 0; i < 100_000; i++) {
-        const a = {i, a: [i]}
-    }
+    // for (let i = 0; i < 100_000; i++) {
+    //     const a = {i, a: [i]}
+    // }
     const done = Atomics.load(counter, 0);
     if (done < N) {
         console.log('Curr', done);

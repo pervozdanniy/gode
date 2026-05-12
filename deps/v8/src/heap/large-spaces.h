@@ -189,7 +189,7 @@ class NewLargeObjectSpace : public LargeObjectSpace {
   void SetCapacity(size_t capacity);
 
  private:
-  size_t capacity_;
+  std::atomic<size_t> capacity_;
 };
 
 class CodeLargeObjectSpace : public OldLargeObjectSpace {

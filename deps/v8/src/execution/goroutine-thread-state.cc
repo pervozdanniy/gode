@@ -374,6 +374,20 @@ void v8_goroutine_deep_compile_script(v8::Isolate* isolate,
                         Compiler::CLEAR_EXCEPTION, &is_compiled_scope);
     }
   }
+
+  // Eagerly create FeedbackVector for the entry function on main thread.
+  // This ensures the goroutine's InterpreterEntryTrampoline sees a valid FV
+  // at frame setup time, so ICs collect feedback from the very first bytecode
+  // instead of running the entire function with *_NoFeedback handlers.
+  if (!i_func->has_feedback_vector()) {
+    Tagged<SharedFunctionInfo> sfi = i_func->shared();
+    if (sfi->HasFeedbackMetadata() && sfi->HasBytecodeArray()) {
+      IsCompiledScope is_compiled(sfi, i_isolate);
+      if (is_compiled.is_compiled()) {
+        JSFunction::EnsureFeedbackVector(i_isolate, i_func, &is_compiled);
+      }
+    }
+  }
 }
 
 // Returns per-M IsolateData pointer (for setting r13 / kRootRegister).

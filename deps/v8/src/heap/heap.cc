@@ -5450,20 +5450,6 @@ bool Heap::ShouldExpandYoungGenerationOnSlowAllocation(size_t allocation_size) {
     return false;
   }
 
-  // GOROUTINE PATCH: When goroutines are actively allocating in NewSpace,
-  // allow expansion up to a limit. Without this, M-thread allocations fail →
-  // trigger Minor GC which can't free live objects → fail again → GC storm.
-  // Cap at 64MB to prevent unbounded growth (Mark-Compact promotes in-place).
-  {
-    extern std::atomic<bool> v8_goroutine_uses_newspace_;
-    if (v8_goroutine_uses_newspace_.load(std::memory_order_relaxed)) {
-      size_t new_space_size = new_space() ? new_space()->Size() : 0;
-      if (new_space_size < 64 * MB) {
-        return true;
-      }
-    }
-  }
-
   if (incremental_marking()->IsMajorMarking() &&
       !AllocationLimitOvershotByLargeMargin()) {
     // Allocate a new page during full GC incremental marking to avoid

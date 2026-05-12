@@ -23,6 +23,8 @@
 #include "src/execution/goroutine-thread-state.h"
 #include "src/heap/local-heap.h"
 #include "src/heap/local-heap-inl.h"
+#include "src/objects/js-function-inl.h"
+#include "src/objects/shared-function-info-inl.h"
 
 // Per-M FeedbackVector creation (goroutine-feedback.cc).
 extern "C" void v8_goroutine_create_per_m_feedback(uintptr_t closure_raw,
@@ -398,6 +400,21 @@ Tagged<Object> BytecodeBudgetInterruptWithStackCheck(Isolate* isolate,
     if (fn->has_feedback_vector()) {
       Tagged<FeedbackVector> fv = fn->feedback_vector();
       v8_goroutine_create_per_m_feedback(fn->ptr(), fv.ptr());
+    } else {
+      // No FV yet (no warmup on main thread). Create canonical FV eagerly
+      // so ICs can collect feedback on M-threads instead of using *_NoFeedback.
+      Tagged<SharedFunctionInfo> sfi = fn->shared();
+      if (sfi->HasFeedbackMetadata() && sfi->HasBytecodeArray()) {
+        IsCompiledScope is_compiled(sfi, real);
+        if (is_compiled.is_compiled()) {
+          JSFunction::EnsureFeedbackVector(real, fn, &is_compiled);
+          // Now clone it to per-M immediately.
+          if (fn->has_feedback_vector()) {
+            Tagged<FeedbackVector> fv = fn->feedback_vector();
+            v8_goroutine_create_per_m_feedback(fn->ptr(), fv.ptr());
+          }
+        }
+      }
     }
 
     // GC safepoint — directly check per-M LocalHeap (not real isolate's
@@ -454,6 +471,21 @@ Tagged<Object> BytecodeBudgetInterrupt(Isolate* isolate, RuntimeArguments& args,
     if (fn->has_feedback_vector()) {
       Tagged<FeedbackVector> fv = fn->feedback_vector();
       v8_goroutine_create_per_m_feedback(fn->ptr(), fv.ptr());
+    } else {
+      // No FV yet (no warmup on main thread). Create canonical FV eagerly
+      // so ICs can collect feedback on M-threads instead of using *_NoFeedback.
+      Tagged<SharedFunctionInfo> sfi = fn->shared();
+      if (sfi->HasFeedbackMetadata() && sfi->HasBytecodeArray()) {
+        IsCompiledScope is_compiled(sfi, real);
+        if (is_compiled.is_compiled()) {
+          JSFunction::EnsureFeedbackVector(real, fn, &is_compiled);
+          // Now clone it to per-M immediately.
+          if (fn->has_feedback_vector()) {
+            Tagged<FeedbackVector> fv = fn->feedback_vector();
+            v8_goroutine_create_per_m_feedback(fn->ptr(), fv.ptr());
+          }
+        }
+      }
     }
 
     // GC safepoint — check per-M LocalHeap flag. Cheap (~1ns) when no GC

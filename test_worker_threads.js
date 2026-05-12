@@ -52,7 +52,7 @@ if (isMainThread) {
 
             sum += j * 10;
             // arr[j] = sum;
-            // const len = arr.push(sum);
+            const len = arr.push(sum);
             // obj[`prop_${j}`] = arr[len - 1]
             // inner(j, sum);
             // obj.curr = arr[len - 1];

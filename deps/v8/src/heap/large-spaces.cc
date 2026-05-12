@@ -357,7 +357,9 @@ NewLargeObjectSpace::NewLargeObjectSpace(Heap* heap, size_t capacity)
 AllocationResult NewLargeObjectSpace::AllocateRaw(LocalHeap* local_heap,
                                                   int object_size) {
   object_size = ALIGN_TO_ALLOCATION_ALIGNMENT(object_size);
-  DCHECK(local_heap->is_main_thread());
+  // GOROUTINE PATCH: M-threads may allocate young large objects here.
+  // AllocateLargePage is already mutex-protected, and GC sweeps new LO space
+  // only during safepoint (M-threads parked).
   // Do not allocate more objects if promoting the existing object would exceed
   // the old generation capacity.
   if (!heap()->CanExpandOldGeneration(SizeOfObjects())) {
@@ -376,26 +378,39 @@ AllocationResult NewLargeObjectSpace::AllocateRaw(LocalHeap* local_heap,
   if (page == nullptr) return AllocationResult::Failure();
 
   // The size of the first object may exceed the capacity.
-  capacity_ = std::max(capacity_, SizeOfObjects());
+  // Use relaxed store — capacity_ is std::atomic for M-thread safety.
+  size_t current_size = SizeOfObjects();
+  size_t old_cap = capacity_.load(std::memory_order_relaxed);
+  while (old_cap < current_size &&
+         !capacity_.compare_exchange_weak(old_cap, current_size,
+                                         std::memory_order_relaxed)) {
+  }
 
   Tagged<HeapObject> result = page->GetObject();
   MemoryChunk* chunk = page->Chunk();
   chunk->SetFlagNonExecutable(MemoryChunk::TO_PAGE);
-  UpdatePendingObject(result);
+  // GOROUTINE PATCH: UpdatePendingObject and allocation observers are
+  // main-thread-only (not thread-safe). Same guard as OldLargeObjectSpace.
+  if (local_heap->is_main_thread()) {
+    UpdatePendingObject(result);
+  }
   if (v8_flags.minor_ms) {
     page->ClearLiveness();
   }
   chunk->InitializationMemoryFence();
   DCHECK(chunk->IsLargePage());
   DCHECK_EQ(page->owner_identity(), NEW_LO_SPACE);
-  AdvanceAndInvokeAllocationObservers(result.address(),
-                                      static_cast<size_t>(object_size));
+  if (local_heap->is_main_thread()) {
+    AdvanceAndInvokeAllocationObservers(result.address(),
+                                        static_cast<size_t>(object_size));
+  }
   return AllocationResult::FromObject(result);
 }
 
 size_t NewLargeObjectSpace::Available() const {
-  DCHECK_GE(capacity_, SizeOfObjects());
-  return capacity_ - SizeOfObjects();
+  size_t cap = capacity_.load(std::memory_order_relaxed);
+  size_t size = SizeOfObjects();
+  return cap > size ? cap - size : 0;
 }
 
 void NewLargeObjectSpace::Flip() {
@@ -435,7 +450,8 @@ void NewLargeObjectSpace::FreeDeadObjects(
 }
 
 void NewLargeObjectSpace::SetCapacity(size_t capacity) {
-  capacity_ = std::max(capacity, SizeOfObjects());
+  capacity_.store(std::max(capacity, SizeOfObjects()),
+                  std::memory_order_relaxed);
 }
 
 CodeLargeObjectSpace::CodeLargeObjectSpace(Heap* heap)

@@ -95,7 +95,17 @@ void HeapAllocator::ReplaceOldSpaceLAB(LinearAllocationArea* lab) {
   // new_allocation_info_.  Create a separate allocator backed by old space
   // so CSA kYoung bump-pointer works via [r13 + new_allocation_info_offset].
   LinearAllocationArea* new_lab = lab - 1;
-  if (v8_flags.minor_ms && heap_->new_space()) {
+  if (v8_flags.sticky_mark_bits) {
+    // Sticky mark bits: no separate NewSpace. kYoung allocations go into
+    // sticky_space (which IS old_space) with kYes generation flag — GC uses
+    // mark bits to distinguish young vs old. Thread-safe: same space as old.
+    new_space_allocator_.emplace(
+        local_heap_,
+        static_cast<SpaceWithLinearArea*>(heap_->sticky_space()),
+        MainAllocator::IsNewGeneration::kYes, new_lab);
+    // Signal Mark-Compact to force in-place page promotion.
+    v8_goroutine_uses_newspace_.store(true, std::memory_order_relaxed);
+  } else if (v8_flags.minor_ms && heap_->new_space()) {
     // Real PagedNewSpace (--minor-ms): M-thread kYoung allocations go into
     // shared PagedNewSpace. SemiSpaceNewSpace is NOT thread-safe.
     new_space_allocator_.emplace(
@@ -119,11 +129,6 @@ AllocationResult HeapAllocator::AllocateRawLargeInternal(
     int size_in_bytes, AllocationType allocation, AllocationOrigin origin,
     AllocationAlignment alignment) {
   DCHECK_GT(size_in_bytes, heap_->MaxRegularHeapObjectSize(allocation));
-  // GOROUTINE PATCH: on M-threads, redirect kYoung large objects to old LO
-  // space. NewLargeObjectSpace is not thread-safe and is managed by Scavenger.
-  if (v8_goroutine_thread && allocation == AllocationType::kYoung) {
-    allocation = AllocationType::kOld;
-  }
   switch (allocation) {
     case AllocationType::kYoung:
       return new_lo_space()->AllocateRaw(local_heap_, size_in_bytes);

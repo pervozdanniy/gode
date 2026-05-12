@@ -1,27 +1,3 @@
-# AI Agent Notes
-
-## File System (WSL)
-
-This project runs inside **WSL (Ubuntu)** accessed from Windows.
-
-**CRITICAL**: When using file editing tools (`insert_edit_into_file`, `replace_string_in_file`, `create_file`, `read_file`), always use the **full Windows UNC path**:
-
-```
-\\wsl.localhost\Ubuntu\home\pervozdanniy\code\gode\<path>
-```
-
-**NOT** the Linux path:
-```
-/home/pervozdanniy/code/gode/<path>   ← WRONG for file tools
-```
-
-**JetBrains MCP tools** (`mcp_jetbrains_*`) use **project-relative paths** (e.g. `src/goroutine/runtime.cc`) with `projectPath=/home/pervozdanniy/code/gode` — this is correct and does NOT need the UNC prefix.
-
-**Terminal commands** (`run_in_terminal`) use Linux paths as usual:
-```bash
-cd /home/pervozdanniy/code/gode && ...
-```
-
 ## Project Overview
 
 - **Project**: GODE — Node.js fork with real coroutines (goroutines)
@@ -35,9 +11,9 @@ cd /home/pervozdanniy/code/gode && ...
 
 | File | Description |
 |------|-------------|
-| `src/goroutine_wrap.cc` | Node.js C++ binding exposing goroutine API to JavaScript (`go`, `yield`, `goid`, `threadid`, `getErrorStack`) |
+| `src/goroutine_wrap.cc` | Node.js C++ binding exposing goroutine API to JavaScript (`go`, `yield`, `goid`, `threadid`, `writeFdSync`) |
 | `lib/goroutine.js` | Public JavaScript API for goroutines; exports `go`, `goyield`, `goid`, `threadid` |
-| `lib/internal/goroutine.js` | Internal implementation wrapping `internalBinding('goroutine')`; `execute()` wraps goroutine fn in try/catch and uses `getErrorStack(e)` (mutex-serialised `e.stack` read via C++) for safe error capture from M-threads |
+| `lib/internal/goroutine.js` | Internal implementation wrapping `internalBinding('goroutine')`; `go()` wraps user fn in try/catch, reads `e.name`+`e.message` safely (avoids `e.stack` which triggers JS execution → crash on M-threads), prints errors to stderr via `_goroutineConsoleWrite`; patches `console.log/error/warn/info/debug` and `process.stdout/stderr.write` on M-threads to use `writeFdSync` (direct `write(2)` syscall) |
 | `src/goroutine/runtime.cc` | M threads, Runtime, Shutdown (two-phase: SignalStop all → JoinThread all) |
 | `src/goroutine/runtime.h` | M + Runtime declarations |
 | `src/goroutine/context.cc` | RunG / YieldG, fcontext switching, ASAN fiber annotations |
@@ -48,7 +24,7 @@ cd /home/pervozdanniy/code/gode && ...
 | `docs/per-m-minor-gc-plan.md` | Per-M Minor GC implementation plan (page tracking, per-M free list, per-M collector) |
 | `deps/v8/src/execution/goroutine-flag.h` | Thin bridge header — the ONLY goroutine include allowed in V8 files; declares `v8_goroutine_thread` and `v8_goroutine_real_isolate` TLS |
 | `deps/v8/src/execution/goroutine-thread.{h,cc}` | Defines `v8_goroutine_thread` and `v8_goroutine_real_isolate` TLS vars; `goroutine-thread.h` re-exports `goroutine-flag.h` |
-| `deps/v8/src/execution/goroutine-thread-state.{h,cc}` | Per-M IsolateData, HSD save/restore, `tls_per_m_isolate_data` TLS |
+| `deps/v8/src/execution/goroutine-thread-state.{h,cc}` | Per-M IsolateData, HSD save/restore, `tls_per_m_isolate_data` TLS; `v8_goroutine_deep_compile_script` also eagerly creates FeedbackVector for entry function via `EnsureFeedbackVector` |
 | `deps/v8/src/execution/goroutine-local-heap.{h,cc}` | Per-M LocalHeap: register worker threads with V8 GC safepoint |
 | `deps/v8/src/execution/goroutine-gc-roots.{h,cc}` | GC root scanning for yielded goroutine mmap stacks (Phase 1.2) |
 | `deps/v8/src/execution/goroutine-shape-lock.{h,cc}` | Map transition mutex (`v8_goroutine_map_transition_lock/unlock`); spinlock with `LocalHeap::Safepoint()` on M-threads to avoid GC deadlock; DCL fast path in `TransitionToDataProperty` skips mutex on cache-hit |
@@ -69,12 +45,13 @@ cd /home/pervozdanniy/code/gode && ...
 | `deps/v8/src/handles/handles{-inl}.h` | Patched: allows handle creation/usage on goroutine M-threads (bypasses DCHECK) |
 | `deps/v8/src/logging/counters.cc` | Patched: `Histogram::AddSample` returns early on M-threads (`if (v8_goroutine_thread) return`) — prevents race on regexp telemetry (`V8.RegExpBacktracks`) when `IrregexpInterpreter` runs from goroutines |
 | `deps/v8/src/objects/descriptor-array-inl.h` | Patched: `SearchWithCache` skips per-Isolate `DescriptorLookupCache` on M-threads (`if (v8_goroutine_thread) return Search(...)`) — the cache is not thread-safe; bypassing it fixes SIGSEGV in `LookupInRegularHolder` during cold property lookups |
-| `deps/v8/src/objects/feedback-vector{-inl}.h` | Patched: IC slot writes (`ComputeHandler`, `SetOptimizedCode`) are skipped on M-threads to prevent shared FV mutation |
-| `deps/v8/src/interpreter/interpreter-assembler.cc` | Patched: `UpdateInterruptBudget` skips shared `FeedbackCell::interrupt_budget` store on M-threads (goroutine flag check via `[r13 + tables_alignment_padding_offset]`) — eliminates MESI cache-line bouncing |
+| `deps/v8/src/builtins/x64/builtins-x64.cc` | Patched: `InterpreterEntryTrampoline` resolves per-M FeedbackVector on M-threads via C call to `v8_goroutine_resolve_feedback`; saves/restores `r9` (`kInterpreterBytecodeOffsetRegister`, caller-saved) around the call |
+| `deps/v8/src/objects/feedback-vector{-inl}.h` | Patched: IC slot writes are now ALLOWED on M-threads — per-M FV clones are thread-private, so no data race |
+| `deps/v8/src/interpreter/interpreter-assembler.cc` | Patched: `UpdateInterruptBudget` uses per-M interrupt budget in IsolateData (`[r13 + goroutine_interrupt_budget_offset]`) on M-threads instead of shared `FeedbackCell::interrupt_budget` — eliminates MESI cache-line bouncing; budget depletion triggers `BytecodeBudgetInterrupt` → FV creation + GC safepoint |
 | `deps/v8/src/objects/map.cc` | Patched: map transitions guarded by `v8_goroutine_map_transition_lock()`; DCL fast path: speculative lock-free `SearchTransition` + `CanHoldValue` before taking mutex |
 | `deps/v8/src/objects/js-objects.cc` | Patched: `MigrateToMap` — no extra locking (seqlock removed; map transition mutex protects transition creation, not MigrateToMap itself) |
 | `deps/v8/src/objects/shared-function-info.cc` | Patched: tier-up skipped on M-threads (`v8_goroutine_thread` guard) |
-| `deps/v8/src/runtime/runtime-internal.cc` | Patched: allocation lock + real Isolate fixup in `RUNTIME_FUNCTION` handlers on M-threads |
+| `deps/v8/src/runtime/runtime-internal.cc` | Patched: `BytecodeBudgetInterrupt` on M-threads resets per-M budget, creates canonical FV via `EnsureFeedbackVector` if missing (no warmup needed), clones to per-M, and calls `LocalHeap::Safepoint()` for GC |
 | `deps/v8/src/api/api{-inl}.h` | Patched: `HandleScope` skips microtask/exception callbacks on goroutine M-threads |
 
 ## JavaScript API
@@ -91,20 +68,23 @@ threadid();             // Get OS thread ID (Linux gettid) of the M-thread execu
 ```
 
 **Output from goroutines:**
-- `console.log()` / `console.error()` are safe — `process.stdout.write` is patched via `fs.WriteSync` (synchronous write(2) syscall) so output from M-threads does not race through libuv
+- `console.log()` / `console.error()` / `console.warn()` / `console.info()` / `console.debug()` are safe — patched in `lib/internal/goroutine.js` to call `writeFdSync` (synchronous `write(2)` syscall) on M-threads, bypassing libuv entirely
+- `process.stdout.write` / `process.stderr.write` are also patched — goroutine M-threads use `writeFdSync` directly, avoiding `Buffer.from()` pool races
 - `console.log` still must NOT be called from inside V8 allocation paths (it is safe at the JS level between goroutine steps)
 
 **Error handling in goroutines:**
 - Uncaught exceptions inside `go(fn)` are caught automatically
-- `e.stack` access is serialised via a `static std::mutex` in `GetErrorStack` C++ binding — safe from concurrent M-threads
-- Errors are forwarded to the main thread and emitted as `'uncaughtException'`
+- `e.stack` is **NOT** accessed — the `.stack` accessor triggers `ErrorStackGetter` → `FormatStackTrace` → JS execution on M-threads → `UNREACHABLE`. Instead, only `e.name` and `e.message` are read (simple data properties, safe on M-threads)
+- Errors are printed to stderr via `_goroutineConsoleWrite` (goroutine-safe `write(2)`); they are NOT forwarded to the main thread
 
 **Usage constraints:**
 - Direct libuv `fs.*` / `net.*` / `http.*` I/O is **NOT** safe from goroutines (libuv is not thread-safe)
 - Only pure JS computation is safe inside goroutines
 - Runtime lazy-inits on first `go()` call; worker threads determined by `GOMAXPROCS` env var
 
-**Test examples:** `test_go.js`, `test_context_switch.js`, `test_thread_ids.js`, `test_memory.js` in project root demonstrate usage patterns.
+**Test examples:** `test_go.js`, `test_context_switch.js`, `test_thread_ids.js`, `test_memory.js`, `test_noalloc.js`, `test_console2.js`, `test_gc_safepoint.js`, `test_worker_threads.js` in project root demonstrate usage patterns.
+
+**Benchmarks:** `bench_single.js` (goroutine vs inline single iteration), `bench_compare.js` (allocation-heavy vs compute-only) in project root.
 
 ## Agent Behaviour Rules
 
@@ -130,11 +110,12 @@ threadid();             // Get OS thread ID (Linux gettid) of the M-thread execu
 - **Shared LAB (no sync)**: `ReplaceOldSpaceLAB()` at M-thread init makes LocalHeap's `old_space_allocator_` point at per-M `IsolateData::old_allocation_info_`. Also creates `new_space_allocator_` backed by old space using per-M `IsolateData::new_allocation_info_` (pointer arithmetic `lab - 1`). Ignition fast path (r13) and LocalHeap share the **same** `LinearAllocationArea` — no manual LAB sync needed. `LabSyncBeforeRun` only syncs `roots_table_` and `marking_flags` after GC (rare). `LabSyncAfterRun` is a no-op.
 - **roots_table_ is a copy**: per-M IsolateData contains a **copy** of main roots_table (~4KB). GC updates only the main copy → must `memcpy` after every safepoint. This is cheap (nanoseconds vs GC milliseconds).
 - **Lock-safepoint deadlock (FIXED)**: any mutex held during V8 allocations must NOT use blocking `mutex.lock()` on goroutine M-threads, because if GC fires the thread is stuck in the kernel and cannot park → GC waits forever. Fix: `v8_goroutine_map_transition_lock()` uses `try_lock()` + `LocalHeap::Safepoint()` spin loop so GC can always proceed. See `goroutine-shape-lock.cc`.
-- **Shared FeedbackVectors / per-M FV (Phase 2 — ACTIVE)**: goroutines now get per-M FeedbackVector clones via `CreatePerMFeedbackVector` (called lazily from `BytecodeBudgetInterrupt`). `UpdateInterruptBudget` in `interpreter-assembler.cc` skips the shared `FeedbackCell::interrupt_budget` store on M-threads (returns `INT32_MAX/2`) to avoid MESI cache-line bouncing. IC slot writes (`ComputeHandler`, `SetOptimizedCode`) are still skipped on M-threads (`feedback-vector-inl.h` patches). Per-M JIT tier-up is still disabled (Phase 2 TODO).
+- **Shared FeedbackVectors / per-M FV (Phase 2 — ACTIVE)**: goroutines now get per-M FeedbackVector clones via `CreatePerMFeedbackVector` (called lazily from `BytecodeBudgetInterrupt`). `UpdateInterruptBudget` in `interpreter-assembler.cc` uses per-M interrupt budget stored in IsolateData (`[r13 + goroutine_interrupt_budget_offset]`) — each M-thread decrements its own budget (no MESI bouncing), and when budget goes negative `BytecodeBudgetInterrupt` fires → creates FV if needed (via `EnsureFeedbackVector`) and clones to per-M. `v8_goroutine_deep_compile_script` also eagerly creates FV for entry functions on main thread at `go()` time, so goroutines have FV on the interpreter frame from the first bytecode. IC slot writes are now ALLOWED on M-threads (per-M FV clones are thread-private). Per-M JIT tier-up is still disabled (Phase 2 TODO).
+- **JIT tier-up crash on M-threads (KNOWN LIMITATION)**: without `--jitless`, functions tier up to Sparkplug/Maglev/TurboFan on the main thread. When goroutines execute optimized code, deoptimization triggers `Deoptimizer::Deoptimizer` which accesses per-M IsolateData fields incorrectly → SIGSEGV. **Current workaround**: use `--jitless` flag. **TODO**: either skip tier-up for functions used by goroutines, or make `Deoptimizer` goroutine-safe.
 - **`v8_goroutine_real_isolate` TLS**: `CEntryStub` computes `Isolate*` as `r13 - kRootRegisterBias`, which resolves to per-M IsolateData (not the real Isolate). `v8_goroutine_real_isolate` holds the correct value. Set in `goroutine-thread.cc`, consumed by the `RUNTIME_FUNCTION` macro in `arguments.h` and in `string-table.cc`. Always set this alongside `v8_goroutine_thread` when activating an M-thread.
 - **Allocation performance (WIP: per-M NewSpace allocation)**: goroutines previously allocated everything into old space (no real young generation). **Active fix**: `ReplaceOldSpaceLAB()` now creates `new_space_allocator_` backed by real `PagedNewSpace` (with `--minor-ms`), enabling Minor Mark-Sweep for goroutine allocations instead of full Mark-Compact. GC safepoint hooks added to allocation failure path (`CollectGarbage`/`CollectAllAvailableGarbage`); per-thread `tls_last_lab_page_` eliminates data race; `ShouldExpandYoungGenerationOnSlowAllocation` allows up to 64MB for goroutine NewSpace; `CollectGarbageForBackground` triggers Minor GC when `v8_goroutine_minor_gc_requested_`. Full plan: `docs/per-m-minor-gc-plan.md`. **Remaining TODO**: per-M page tracking, per-M free list, per-M Minor GC collector, scheduler local-yield + work-steal page promotion.
-- **M-threads don't respond to SafepointScope in tight loops (KNOWN LIMITATION)**: M-threads executing tight JS loops without allocations (e.g. `for (j=0; j<10M; j++) sum += j*10`) never check `SafepointRequested`. `UpdateInterruptBudget` in `interpreter-assembler.cc` returns `INT32_MAX/2` for M-threads (to avoid MESI cache-line bouncing on shared `FeedbackCell::interrupt_budget`), so the interrupt handler never fires and `Safepoint()` is never called. **Consequence**: if main thread creates a `SafepointScope` (e.g. via `StartMinorMSIncrementalMarkingIfNeeded`), it hangs in `WaitUntilRunningThreadsInSafepoint` waiting for M-threads that never park. **Current workaround**: removed `StartMinorMSIncrementalMarkingIfNeeded()` from the goroutine patch in `CollectGarbageForBackground` (heap.cc) — this was the only place where main thread independently initiated SafepointScope while M-threads could be running. GC is now triggered only by allocation failure paths, where M-threads park themselves before SafepointScope is created. **Proper fix (TODO)**: per-M interrupt budget counter stored in IsolateData (accessed via r13), so each M-thread decrements its own budget without MESI bouncing, and the interrupt handler fires periodically → calls `LocalHeap::Safepoint()`. Alternatively, inject safepoint checks at JumpLoop (backward branches) via codegen in `interpreter-assembler.cc`.
-- **`FilterNormalObject` patch in Minor Mark-Sweep (INVESTIGATION TODO)**: conservative stack scanning during Minor GC can encounter false-positive pointers to NewSpace pages that contain garbage map words. The `FilterNormalObject` patch in `minor-mark-sweep.cc` validates Map addresses via `LookupChunkContainingAddressInSafepoint` + meta-map ReadOnlySpace check to avoid SIGSEGV in `SizeFromMap`. **Open question**: V8's standard worker threads (via `--parallel-marking`, background compilation, etc.) also use conservative stack scanning but do NOT need this filter. Why do goroutines specifically trigger this? Possible causes: (1) goroutine mmap stacks contain stale V8 pointers from previous goroutine executions (stack reuse without zeroing); (2) per-M LAB pages mix live objects with uninitialized memory differently from standard thread allocation; (3) the conservative stack walker sees more false positives on goroutine stacks because they are smaller (64KB) and reused more aggressively. Needs investigation to determine if the root cause can be fixed upstream instead of filtering in the scanner.
+- **M-threads DO respond to SafepointScope via BytecodeBudgetInterrupt (FIXED)**: `UpdateInterruptBudget` now uses per-M budget in IsolateData (via r13, default 65536). When budget depletes → `BytecodeBudgetInterrupt` fires → `LocalHeap::Safepoint()` is called. This means M-threads in tight loops WILL periodically park for GC. **Note**: extremely tight compute-only loops (no allocations, no backward jumps with budget cost) may still delay safepoint response slightly, but the budget mechanism ensures eventual parking.
+- **`FilterNormalObject` patch in Minor Mark-Sweep**: Conservative stack scanning walks the main-thread OS stack for potential pointers into NewSpace TO_PAGE pages. When a false-positive matches a NewSpace page, `FindPreviousValidObject` → `SizeFromMap` iterates through objects. Without goroutines only the main thread allocates in NewSpace, so all pages are fully iterable. With goroutines, M-threads allocate into shared PagedNewSpace — page pool reuse or LAB recycling can leave stale object layouts where `SizeFromMap` reads garbage → SIGSEGV. The patch validates Map addresses via `LookupChunkContainingAddressInSafepoint` + meta-map ReadOnlySpace check (2 memory reads, nanosecond cost). **Kept as permanent safety net.**
 
 ## ASAN Build
 
