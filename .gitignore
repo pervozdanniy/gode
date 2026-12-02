@@ -18,6 +18,7 @@
 !.gitpod.yml
 !.mailmap
 !.nycrc
+!.wayfinder
 !.yamllint.yaml
 !.configurations/
 !/.npmrc

@@ -1,0 +1,3 @@
+# User data races: no memory safety, but no raw crash
+
+We do not make user data races memory-safe: the user is responsible for synchronizing access to shared objects, and racy code may produce any values. Two guarantees remain. First, a fault caused by such a race must become a JS-observable **race fault** that allows graceful shutdown, never a bare SIGSEGV. Second, races on engine-internal shared state (the shape transition tree, in-place mutations such as string flattening or `MakeThin`) are not user races: shapes are a JavaScript-engine concept, so GODE must handle them correctly and fast, with minimal locking. Java-style memory safety was rejected because it would put synchronization on every field access.
